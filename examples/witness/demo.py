@@ -1,5 +1,6 @@
 """Disposable worker and simulated private archive. No real AWS credentials used."""
 
+import os
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,7 +16,9 @@ from witness import (
     action_id,
     digest,
     encode,
+    parse,
     public,
+    require,
     sign,
     verify,
 )
@@ -63,19 +66,40 @@ def demo(out):
     (out / "pins.json").write_bytes(encode(vars(run)))
     archive = Archive(s3, run, archive_key)
     ack = archive.append(run.open(owner))
-    parent = None
-    with tempfile.TemporaryDirectory() as workspace:
+
+    def persist(kind, index, value):
+        # Simulated operator-owned journal outside the disposable workspace.
+        # A production collector needs an independent durable owner service.
+        with (out / "journal.jsonl").open("ab") as journal:
+            journal.write(
+                encode(
+                    {"run": run.context, "kind": kind, "index": index, "digest": value}
+                )
+                + b"\n"
+            )
+            journal.flush()
+            os.fsync(journal.fileno())
+
+    persist("ack", 0, digest(ack))
+
+    def events(folder, worker):
+        parent = None
         for i in range(1, 19):
             data = action(worker, i, parent)
-            (Path(workspace) / f"{i}.json").write_bytes(data)
+            (folder / f"{i}.json").write_bytes(data)
             if i == 18:
                 break
-            ack = archive.append(run.step(i, ack, data))
+            yield data
             parent, _ = action_id(data, run.worker, run.worker_id, run.session)
-    checkpoint = digest(ack)
-    del worker, archive, archive_key, data, ack, owner, parent
+
+    with tempfile.TemporaryDirectory() as workspace:
+        archive.collect(events(Path(workspace), worker), 0, ack, persist)
+    del worker, archive, archive_key, ack, owner
+    last = parse((out / "journal.jsonl").read_bytes().splitlines()[-1])
+    require(last["run"] == run.context and last["kind"] == "ack", "unresolved journal")
+    checkpoint = last["digest"]
     print("Simulated archive. Worker directory removed. No closing record.")
-    entries = Archive(s3, run).export()
+    entries = Archive(s3, run).recover(last["index"], checkpoint)
     (out / "prefix.json").write_bytes(encode(entries))
     print(verify(run, entries, checkpoint))
     print("Trusted checkpoint:", checkpoint)

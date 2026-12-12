@@ -341,6 +341,55 @@ class Archive:
         verify(self.run, entries, checkpoint)
         return entries
 
+    def collect(self, envelopes, index, head, persist):
+        """Forward one run's ordered original envelopes from an authenticated source.
+
+        The trusted caller owns index/head. persist(kind, index, digest) must be
+        durable before returning. Stop consuming on either side's failure.
+        """
+        require(self.key is not None, "read only")
+        require(type(index) is int and 0 <= index < LIMIT, "invalid starting index")
+        versions = self.versions()
+        require(len(versions) == 2 * (index + 1), "reconcile archive before collecting")
+        state = verify(self.run, self.load(versions, index + 1), digest(head))
+        require(state["closure"] == "missing", "already closed")
+        parent = state["last_action"] if index else self.run.prior_action
+        for envelope in envelopes:
+            index += 1
+            require(index < LIMIT - 1, "reserve space for close")
+            require(len(envelope) <= MAX_BYTES, "envelope too large")
+            raw = self.run.step(index, head, envelope)
+            parent = check_record(self.run, raw, index, digest(head), parent)
+            persist("intent", index, digest(raw))
+            head = self.append(raw)
+            persist("ack", index, digest(head))
+        return head
+
+    def resume(self, index, previous, expected):
+        """Finish one interrupted append from the owner's journal and locked bytes.
+
+        previous and expected are the independently journaled checkpoint and
+        record digest. Never derive either from the unacknowledged S3 tail.
+        """
+        require(self.key is not None, "read only")
+        require(type(index) is int and 0 < index < LIMIT, "invalid resume index")
+        versions = self.versions()
+        path = self.prefix + str(index)
+        data, ack = path + "/data", path + "/ack"
+        require(
+            data in versions and len(versions) == 2 * index + 1 + int(ack in versions),
+            "missing or superseded tail",
+        )
+        raw = self.read(data, versions[data])
+        require(digest(raw) == expected, "unexpected pending record")
+        record = parse(raw)
+        require(
+            record["index"] == index and record["previous"] == previous,
+            "pending checkpoint mismatch",
+        )
+        # Re-enter the normal checks for signature, ancestry, retention and close.
+        return self.append(raw)
+
     def append(self, raw):
         require(time() < self.run.until, "retention expired")
         require(self.key is not None, "read only")

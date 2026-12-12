@@ -27,7 +27,7 @@ The owner opens a run before work begins. The worker creates 18 actions,
 archives 17, then loses its temporary directory without closing. A new
 reader rebuilds the index from object versions with no signing keys. Copy
 the printed sha256 checkpoint into the command below. Use a new extraction
-directory. The demo writes only public pins and the exported records.
+directory. The demo writes only public pins, a digest journal and the exported records.
 
 ```sh
 python witness.py "$work/reviewer/prefix.json" \
@@ -110,3 +110,29 @@ a separately authorized sandbox. A local spool is still local. Hold any
 protected acceptance during an outage. No live account setup, repository
 webhook, automatic daemon forwarding, PR capture or merge enforcement is
 part of this experiment.
+
+## Streaming and restart
+
+After the trusted operator records the opening acknowledgment, call
+`archive.collect(envelopes, index, head, persist)` with an ordered iterator of
+original DSSE envelope bytes, the last acknowledged index and the original
+signed acknowledgment bytes. Only send events selected for this run.
+The example streams synthetic actions from the worker. It does not watch
+a checkout or grant the worker access to archive credentials.
+
+The caller provides a durable, run-scoped journal. Before each append,
+`persist("intent", index, digest)` saves the expected record digest. After
+readback, `persist("ack", index, digest)` saves the checkpoint. The collector
+stops on error. Keep this journal independent of both the worker and the
+archive. The demo uses a local file outside the disposable directory to
+illustrate ordering. It does not provide separate administrative custody.
+
+On restart with a pending intent, load the previous checkpoint digest and
+the pending record digest from that journal. Under the same single-writer
+lease, call `archive.resume(index, previous_digest, pending_digest)`. Save
+the returned acknowledgment digest before continuing. If S3 stored only
+the data, resume revalidates it before signing. If the response was lost,
+resume returns the existing exact acknowledgment. Missing data, a fork,
+a stale checkpoint or different bytes stop recovery. Preserve the last
+verified prefix and report the gap. Never invent a replacement or sign a
+close on behalf of a lost worker.

@@ -263,3 +263,95 @@ class Recovery(unittest.TestCase):
     def test_same_key_cannot_be_owner_and_worker(self):
         with self.assertRaisesRegex(Invalid, "separate"):
             replace(self.run, owner=self.run.worker)
+
+    def interrupt(self, after_ack=False):
+        original = self.archive.put
+
+        def write(key, raw):
+            if key.endswith("/ack"):
+                if after_ack:
+                    original(key, raw)
+                raise OSError("lost response")
+            return original(key, raw)
+
+        with (
+            patch.object(self.archive, "put", side_effect=write),
+            self.assertRaises(OSError),
+        ):
+            self.archive.append(self.record)
+        return Archive(self.s3, self.run, self.archive_key)
+
+    def test_recover_pending_without_worker_bytes(self):
+        expected = digest(self.record)
+        restarted = self.interrupt()
+        del self.data, self.record, self.worker, self.archive
+        head = restarted.resume(1, digest(self.first), expected)
+        self.assertEqual(head, restarted.resume(1, digest(self.first), expected))
+        self.assertEqual(len(restarted.recover(1, digest(head))), 2)
+
+    def test_lost_response_returns_identical_checkpoint(self):
+        restarted = self.interrupt(after_ack=True)
+        original = decode(restarted.export()[1]["ack"])
+        with patch.object(
+            restarted, "put", side_effect=AssertionError("duplicate write")
+        ):
+            self.assertEqual(
+                restarted.resume(1, digest(self.first), digest(self.record)), original
+            )
+
+    def test_resume_requires_independent_intent_and_previous_checkpoint(self):
+        restarted = self.interrupt()
+        for head, expected in [
+            (digest(b"other"), digest(self.record)),
+            (digest(self.first), digest(b"other")),
+        ]:
+            with self.assertRaises(Invalid):
+                restarted.resume(1, head, expected)
+        with self.assertRaisesRegex(Invalid, "pending"):
+            restarted.export()
+
+    def test_resume_rejects_missing_or_superseded_record(self):
+        with self.assertRaises(Invalid):
+            self.archive.resume(1, digest(self.first), digest(self.record))
+        head = self.archive.append(self.record)
+        self.archive.append(self.run.close(self.owner, 2, head))
+        with self.assertRaises(Invalid):
+            self.archive.resume(1, digest(self.first), digest(self.record))
+
+    def test_retry_rechecks_original_worker_signature(self):
+        bad = self.run.step(
+            1, self.first, action(Ed25519PrivateKey.generate(), 1, None)
+        )
+        self.archive.put(self.archive.prefix + "1/data", bad)
+        with self.assertRaisesRegex(Invalid, "signature"):
+            self.archive.resume(1, digest(self.first), digest(bad))
+
+    def test_stream_checkpoints_before_collecting_next_action(self):
+        journal = []
+
+        def record(kind, index, value):
+            journal.append((kind, index, value))
+
+        def stream():
+            yield self.data
+            self.assertEqual(journal[-1][0], "ack")
+            yield action(
+                self.worker,
+                2,
+                action_id(
+                    self.data, self.run.worker, self.run.worker_id, self.run.session
+                )[0],
+            )
+
+        head = self.archive.collect(stream(), 0, self.first, record)
+        self.assertEqual([k for k, i, v in journal], ["intent", "ack", "intent", "ack"])
+        self.assertEqual(journal[-1], ("ack", 2, digest(head)))
+        self.assertEqual(len(self.archive.recover(2, digest(head))), 3)
+
+    def test_collector_stops_when_owner_journal_is_down(self):
+        def down(*args):
+            raise OSError("journal offline")
+
+        with self.assertRaises(OSError):
+            self.archive.collect([self.data], 0, self.first, down)
+        self.assertEqual(len(self.archive.export()), 1)
