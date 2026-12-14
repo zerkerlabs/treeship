@@ -1,0 +1,1 @@
+- **Witness recovery example.** A worker that exits before session close can leave no local package. The opt-in Python example under `examples/witness` uses a simulated private S3 archive to recover previously acknowledged action envelopes and reports the missing close. It does not change capture defaults.

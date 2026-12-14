@@ -1,0 +1,4 @@
+# Isolated example only. The offline verifier needs only cryptography.
+cryptography>=42,<52
+boto3>=1.40,<2
+moto[s3]>=5.2,<6
